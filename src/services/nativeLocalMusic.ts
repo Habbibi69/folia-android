@@ -1,5 +1,5 @@
 import type { LocalSong } from '../types';
-import { saveLocalSongs } from './db';
+import { getLocalSongs, saveLocalSongs } from './db';
 import { buildImportedMetadataSnapshot } from '../utils/localSongMetadata';
 import { parseEmbeddedMetadataAsync } from '../utils/localMetadataWorkerClient';
 import { noteLibraryStep } from '../nativeBridge/api/libraryTrace.js';
@@ -181,6 +181,57 @@ export const requestAndroidAllFilesAccess = async (): Promise<boolean> => {
 };
 
 /**
+ * Reads the lyrics embedded in each scanned file's tags (ID3 USLT, Vorbis LYRICS, MP4 ©lyr)
+ * and stores them the same way the desktop import does.
+ *
+ * MediaStore only hands back title/artist/album, and Android 11+ will not let the app read a
+ * sidecar `.lrc` next to the song without "All files access" — but the audio file itself is
+ * readable. Downloaders such as LastWave write the synced LRC into the tags, so this is what
+ * makes their lyrics show up. Files already parsed at the same size are reused, not re-read.
+ */
+const attachEmbeddedLyrics = async (songs: LocalSong[], tracks: NativeAudioTrack[]): Promise<void> => {
+    if (songs.length === 0) return;
+    const urlById = new Map(tracks.map(track => [`android-media-${track.id}`, track.url]));
+    let previous = new Map<string, LocalSong>();
+    try {
+        previous = new Map((await getLocalSongs()).map(song => [song.id, song]));
+    } catch {
+        // No earlier library to reuse: parse everything.
+    }
+
+    let parsed = 0;
+    let withLyrics = 0;
+    for (const song of songs) {
+        const before = previous.get(song.id);
+        if (before && before.fileSize === song.fileSize && typeof before.hasEmbeddedLyrics === 'boolean') {
+            song.hasEmbeddedLyrics = before.hasEmbeddedLyrics;
+            song.embeddedLyricsContent = before.embeddedLyricsContent;
+            song.hasEmbeddedTranslationLyrics = before.hasEmbeddedTranslationLyrics;
+            song.embeddedTranslationLyricsContent = before.embeddedTranslationLyricsContent;
+            if (song.hasEmbeddedLyrics) withLyrics += 1;
+            continue;
+        }
+        const url = urlById.get(song.id);
+        if (!url) continue;
+        try {
+            const blob = await (await fetch(url)).blob();
+            const metadata = await parseEmbeddedMetadataAsync(new File([blob], song.fileName, {
+                type: song.mimeType || 'audio/*',
+            }), false);
+            parsed += 1;
+            song.hasEmbeddedLyrics = !!metadata?.lyrics;
+            song.embeddedLyricsContent = metadata?.lyrics;
+            song.hasEmbeddedTranslationLyrics = !!metadata?.translationLyrics;
+            song.embeddedTranslationLyricsContent = metadata?.translationLyrics;
+            if (song.hasEmbeddedLyrics) withLyrics += 1;
+        } catch (error) {
+            console.warn('[NativeLocalMusic] Failed to read embedded lyrics', song.fileName, error);
+        }
+    }
+    noteLibraryStep('local', 'scan:embedded-lyrics', { parsed, withLyrics });
+};
+
+/**
  * 扫描设备音乐库（MediaStore）导入。
  *
  * 这是文件选择器之外的备用入口：选择器需要用户在系统文件管理器里自己找到文件，
@@ -238,6 +289,8 @@ export const scanAndroidDeviceMusic = async (): Promise<LocalSong[]> => {
                 noAutoMatch: false,
             };
         });
+
+        await attachEmbeddedLyrics(songs, response.tracks || []);
 
         if (songs.length > 0) {
             await saveLocalSongs(songs);

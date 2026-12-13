@@ -1,0 +1,91 @@
+# Builds the Android APK on every push to the Android branch (or by hand from the Actions tab)
+# and publishes it as a GitHub release, so it can be downloaded straight to a phone.
+name: Android APK
+
+on:
+  push:
+    branches: [android-0.7.22]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK parts
+        run: sdkmanager "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build music sources
+        run: npm run sources:build
+
+      - name: Build web app and sync into Android project
+        run: npm run cap:sync:android
+
+      # The wrapper points at a mirror in China; GitHub runners reach Gradle's own server faster.
+      - name: Use the official Gradle download
+        run: sed -i 's#https\\://mirrors.cloud.tencent.com/gradle/#https\\://services.gradle.org/distributions/#' android/gradle/wrapper/gradle-wrapper.properties
+
+      # Keep one signing key across builds so a new APK installs over the previous one.
+      - name: Restore signing key
+        id: keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: folia-debug-keystore-v1
+
+      - name: Create signing key
+        if: steps.keystore.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.android
+          keytool -genkeypair -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey \
+            -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Build APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Name the APK
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/debug/app-debug.apk "out/Folia-Android-lrc-${{ github.run_number }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Folia-Android-lrc-${{ github.run_number }}
+          path: out/*.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: lrc-build-${{ github.run_number }}
+          name: Folia Android (embedded lyrics) build ${{ github.run_number }}
+          body: Android build with lyrics read from inside the song files when scanning the phone.
+          files: out/*.apk
